@@ -77,6 +77,12 @@ init_config() {
     INTERFACE=$(uci_get uestc_authclient "$SESSION_ID" listen_interface wan)
     HEARTBEAT_HOSTS=$(uci -q get "uestc_authclient.$SESSION_ID.listen_hosts") || \
         HEARTBEAT_HOSTS="223.5.5.5 119.29.29.29"
+    HTTPS_PROBE_URLS=$(uci -q get "uestc_authclient.$SESSION_ID.listen_https_urls") || \
+        HTTPS_PROBE_URLS="https://www.baidu.com/robots.txt https://connectivitycheck.gstatic.com/generate_204"
+    HTTPS_PROBE_TIMEOUT=$(uci_get uestc_authclient "$SESSION_ID" listen_https_timeout 6)
+    case "$HTTPS_PROBE_TIMEOUT" in
+        ''|*[!0-9]*) HTTPS_PROBE_TIMEOUT=6 ;;
+    esac
 
     # logging block
     LOG_RETENTION_DAYS=$(uci_get uestc_authclient "$SESSION_ID" log_rdays 7)
@@ -130,6 +136,7 @@ init_config() {
     
     limited_monitoring_notice_flag=0  # Flag to prevent loop logging
     in_backoff_mode=0  # Flag to indicate if we're in backoff mode
+    https_fallback_notice_flag=0  # Avoid logging the same ICMP fallback every cycle
 
     log_message "$MSG_MONITOR_SCRIPT_STARTED"
 
@@ -256,6 +263,17 @@ is_in_scheduled_window() {
 control_network() {
     local action="$1"
     local reason="$2"
+
+    # Backoff only delays authentication retries. Never turn off a potentially
+    # healthy WAN interface merely because reachability probes or login failed.
+    if [ "$reason" = "backoff" ]; then
+        if [ "$action" = "down" ]; then
+            log_message "$MSG_BACKOFF_HOLD"
+        fi
+        interface_is_down=0
+        interface_is_down_reason=""
+        return 0
+    fi
     
     # Handle network down action
     if [ "$action" = "down" ]; then
@@ -299,8 +317,6 @@ control_network() {
             mkdir -p "$(dirname "$NETWORK_STATUS_FILE")" 2>/dev/null
             echo "0" > $NETWORK_STATUS_FILE 2>/dev/null
             
-        elif [ "$reason" = "backoff" ]; then
-            log_message "$MSG_BACKOFF_DISCONNECT"
         fi
         
         # Physically disconnect
@@ -335,9 +351,6 @@ control_network() {
             network_down=0
             # Remove last login file to reset limited monitoring
             rm -f $LAST_LOGIN_FILE 2>/dev/null
-        elif [ "$reason" = "backoff" ]; then
-            log_message "$MSG_BACKOFF_RECONNECT"
-            # Don't reset backoff mode yet - let network check determine if truly back online
         fi
         
         # Physically reconnect
@@ -466,22 +479,63 @@ check_interface_ip() {
 }
 
 #######################################
-# Ping heartbeat hosts
+# Check HTTPS connectivity after all ICMP heartbeat probes fail.
+# HTTPS prevents a captive portal redirect from being mistaken for Internet
+# access, while still detecting cases where ICMP alone is filtered or dropped.
 #######################################
-ping_heartbeat_hosts() {
-    local status_code=0
-    # Check if the heartbeat hosts are reachable
-    for HOST in $HEARTBEAT_HOSTS; do
-        ping -I $INTERFACE -c 1 -W 1 -n $HOST >/dev/null 2>&1
-        if [ $? -eq 0 ]; then
-            status_code=1  # Host is reachable
+probe_https_connectivity() {
+    local probe_url
+
+    command -v uclient-fetch >/dev/null 2>&1 || return 1
+
+    for probe_url in $HTTPS_PROBE_URLS; do
+        if uclient-fetch -q -T "$HTTPS_PROBE_TIMEOUT" -O /dev/null \
+            "$probe_url" >/dev/null 2>&1; then
+            return 0
         fi
     done
+
+    return 1
+}
+
+#######################################
+# Probe network reachability.
+# Returns 1 when reachable and 0 when unreachable to preserve the historical
+# return contract used by the monitor loop.
+#######################################
+probe_network_reachability() {
+    local status_code=0
+    local heartbeat_host
+
+    # Check if the heartbeat hosts are reachable
+    for heartbeat_host in $HEARTBEAT_HOSTS; do
+        if ping -I "$INTERFACE" -c 1 -W 1 -n "$heartbeat_host" >/dev/null 2>&1; then
+            status_code=1  # Host is reachable
+            break
+        fi
+    done
+
+    # ICMP can be filtered or rate-limited while normal Internet access still
+    # works. Confirm with HTTPS before declaring the network unavailable.
+    if [ "$status_code" -eq 0 ]; then
+        if probe_https_connectivity; then
+            status_code=1
+            if [ "$https_fallback_notice_flag" -eq 0 ]; then
+                log_message "$MSG_HTTPS_FALLBACK_REACHABLE"
+                https_fallback_notice_flag=1
+            fi
+        else
+            https_fallback_notice_flag=0
+        fi
+    else
+        https_fallback_notice_flag=0
+    fi
+
     # Write status code to the network status file
     mkdir -p "$(dirname "$NETWORK_STATUS_FILE")" 2>/dev/null
-    echo "$status_code" > $NETWORK_STATUS_FILE 2>/dev/null
+    echo "$status_code" > "$NETWORK_STATUS_FILE" 2>/dev/null
 
-    return $status_code  # No hosts reachable
+    return $status_code  # 1 means reachable; 0 means unreachable
 }
 
 
@@ -492,7 +546,7 @@ ping_heartbeat_hosts() {
 check_network_connectivity() {
 
     # Check network connectivity
-    ping_heartbeat_hosts
+    probe_network_reachability
     network_reachable=$?
 
     if [ "$1" -eq 1 ]; then
@@ -530,7 +584,7 @@ check_network_connectivity() {
             interface_is_down_reason=""
 
             # Check if network is now reachable after authentication
-            ping_heartbeat_hosts
+            probe_network_reachability
             network_reachable=$?
             
             if [ "$network_reachable" -eq 0 ]; then
@@ -552,7 +606,7 @@ check_network_connectivity() {
                 
                 log_printf "$MSG_BACKOFF_APPLIED" "$CURRENT_CHECK_INTERVAL"
 
-                # Immediately disconnect network for backoff
+                # Enter backoff without disconnecting the WAN interface.
                 in_backoff_mode=1
                 control_network "down" "backoff"
 

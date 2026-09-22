@@ -22,6 +22,7 @@ init_i18n() {
         MSG_MONITOR_SCRIPT_EXIT="监控脚本已终止。"
         MSG_NETWORK_REACHABLE="网络已恢复正常。"
         MSG_NETWORK_UNREACHABLE="网络连通性检查失败 (%s/%s)"
+        MSG_HTTPS_FALLBACK_REACHABLE="ICMP 心跳检查失败，但 HTTPS 连通性复核成功；保持当前网络连接。"
         MSG_TRY_RELOGIN="连续 %s 次网络不可达，尝试重新登录..."
         MSG_TRY_RELOGIN_BACKOFF="退避模式中，再次尝试重新登录..."
         MSG_DISCONNECT_TIME="达到计划断网时间，断开网络连接。"
@@ -37,7 +38,7 @@ init_i18n() {
         MSG_BACKOFF_APPLIED="应用退避策略，将检测间隔增加到 %s 秒。"
         MSG_BACKOFF_RESET="网络已恢复，重置检测间隔为 %s 秒。"
         MSG_BACKOFF_RESET_AFTER_SCHEDULE="达到计划断网时间，重置退避状态。"
-        MSG_BACKOFF_DISCONNECT="进入退避模式，断开网络连接。"
+        MSG_BACKOFF_HOLD="进入退避模式，保持网络接口在线并延迟重试。"
         MSG_BACKOFF_RECONNECT="退避间隔结束，恢复网络连接。"
         MSG_LIMITED_MONITORING_BYPASSED="正处于退避模式，忽略限时监控。"
         MSG_AUTH_FAILED_NETWORK_STILL_DOWN="认证尝试后网络仍不可达。"
@@ -85,6 +86,7 @@ init_i18n() {
         MSG_MONITOR_SCRIPT_EXIT="Monitor script stopped."
         MSG_NETWORK_REACHABLE="Network has recovered."
         MSG_NETWORK_UNREACHABLE="Network connectivity check failed (%s/%s)"
+        MSG_HTTPS_FALLBACK_REACHABLE="ICMP heartbeat probes failed, but the HTTPS connectivity check succeeded; keeping the current connection."
         MSG_TRY_RELOGIN="Network unreachable for %s times, attempting to re-login..."
         MSG_TRY_RELOGIN_BACKOFF="Backoff mode, attempting to re-login again..."
         MSG_DISCONNECT_TIME="Reached scheduled disconnect time, disconnecting network."
@@ -100,7 +102,7 @@ init_i18n() {
         MSG_BACKOFF_APPLIED="Applied backoff policy, increased check interval to %s seconds."
         MSG_BACKOFF_RESET="Network recovered, reset check interval to %s seconds."
         MSG_BACKOFF_RESET_AFTER_SCHEDULE="Reached scheduled disconnect time, resetting backoff state."
-        MSG_BACKOFF_DISCONNECT="Entering backoff mode, disconnecting network."
+        MSG_BACKOFF_HOLD="Entering backoff mode, keeping the network interface up while delaying retries."
         MSG_BACKOFF_RECONNECT="Backoff period ended, restoring network connection."
         MSG_LIMITED_MONITORING_BYPASSED="In backoff mode, bypassing limited monitoring."
         MSG_AUTH_FAILED_NETWORK_STILL_DOWN="Network still unreachable after authentication attempt."
@@ -159,4 +161,4 @@ get_message() {
 }
 
 # Initialize messages
-init_i18n 
+init_i18n
