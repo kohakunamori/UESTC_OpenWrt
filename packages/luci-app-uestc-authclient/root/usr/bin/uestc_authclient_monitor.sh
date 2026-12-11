@@ -2,26 +2,32 @@
 
 # Main script for monitoring network connectivity and handling authentication
 
-# Source the shared logging utility functions
-. /usr/lib/uestc_authclient/log_utils.sh
+LIB_DIR="${UESTC_AUTHCLIENT_LIB_DIR:-/usr/lib/uestc_authclient}"
+SYS_CLASS_NET_DIR="${UESTC_AUTHCLIENT_SYS_NET_DIR:-/sys/class/net}"
+WAN_RECOVERY_DOWN_SLEEP="${UESTC_AUTHCLIENT_WAN_DOWN_SLEEP:-3}"
+WAN_RECOVERY_SETTLE_SLEEP="${UESTC_AUTHCLIENT_WAN_SETTLE_SLEEP:-2}"
 
-# Source the internationalization support
-. /usr/lib/uestc_authclient/i18n.sh
+# Source the internationalization support and shared logging utilities
+. "$LIB_DIR/i18n.sh"
+. "$LIB_DIR/log_utils.sh"
 
 #######################################
 # Global – session id is mandatory
 #######################################
 SESSION_ID="$1"
-[ -z "$SESSION_ID" ] && {
-    echo "Usage: $0 <session_id>" >&2
-    exit 1
-}
 
 log_to_global() {
     set_log_domain "global"
     log_printf "$MSG_MONITOR_SCRIPT_EXIT (%s)" "$SESSION_ID"
 }
-trap log_to_global EXIT
+
+if [ "${UESTC_AUTHCLIENT_MONITOR_SOURCE_ONLY:-0}" != "1" ]; then
+    [ -z "$SESSION_ID" ] && {
+        echo "Usage: $0 <session_id>" >&2
+        exit 1
+    }
+    trap log_to_global EXIT
+fi
 
 #######################################
 # uci_get – Handle uci config gets safely
@@ -84,6 +90,23 @@ init_config() {
         ''|*[!0-9]*) HTTPS_PROBE_TIMEOUT=6 ;;
     esac
 
+    # Stale WAN session recovery (e.g. BRAS dropped IPoE session while link stays up)
+    WAN_RECOVERY_ENABLED=$(uci_get uestc_authclient "$SESSION_ID" wan_recovery_enabled 1)
+    case "$WAN_RECOVERY_ENABLED" in
+        0|1) ;;
+        *) WAN_RECOVERY_ENABLED=1 ;;
+    esac
+
+    WAN_RECOVERY_COOLDOWN=$(uci_get uestc_authclient "$SESSION_ID" wan_recovery_cooldown 900)
+    case "$WAN_RECOVERY_COOLDOWN" in
+        ''|*[!0-9]*) WAN_RECOVERY_COOLDOWN=900 ;;
+    esac
+
+    WAN_RECOVERY_WAIT=$(uci_get uestc_authclient "$SESSION_ID" wan_recovery_wait 20)
+    case "$WAN_RECOVERY_WAIT" in
+        ''|*[!0-9]*) WAN_RECOVERY_WAIT=20 ;;
+    esac
+
     # logging block
     LOG_RETENTION_DAYS=$(uci_get uestc_authclient "$SESSION_ID" log_rdays 7)
     
@@ -119,7 +142,7 @@ init_config() {
     NETWORK_STATUS_FILE="/tmp/uestc_authclient/$SESSION_ID/network_status"
 
     # Use the new unified authentication script
-    AUTH_SCRIPT="/usr/bin/uestc_authclient_script.sh"
+    AUTH_SCRIPT="${UESTC_AUTHCLIENT_AUTH_SCRIPT:-/usr/bin/uestc_authclient_script.sh}"
 
     # Define maximum consecutive failures
     MAX_FAILURES=3  # Maximum failure count
@@ -137,6 +160,9 @@ init_config() {
     limited_monitoring_notice_flag=0  # Flag to prevent loop logging
     in_backoff_mode=0  # Flag to indicate if we're in backoff mode
     https_fallback_notice_flag=0  # Avoid logging the same ICMP fallback every cycle
+    last_wan_recovery_time=0  # Timestamp of last stale-WAN DHCP recovery
+    wan_stale_reason=""       # Last detected stale-WAN reason
+    wan_stale_gateway=""      # Last detected unreachable IPv4 gateway
 
     log_message "$MSG_MONITOR_SCRIPT_STARTED"
 
@@ -540,6 +566,218 @@ probe_network_reachability() {
 
 
 #######################################
+# Resolve the L3 netdev name for $INTERFACE (which may be a netifd name like "wan" or netdev like "eth1")
+#######################################
+resolve_wan_netdev() {
+    local dev=""
+
+    if [ -d "$SYS_CLASS_NET_DIR/$INTERFACE" ]; then
+        printf "%s\n" "$INTERFACE"
+        return 0
+    fi
+
+    if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+        dev=$(ubus call network.interface dump 2>/dev/null | \
+            jsonfilter -e "@.interface[@.interface=\"$INTERFACE\"].l3_device" 2>/dev/null | head -n 1)
+        if [ -z "$dev" ]; then
+            dev=$(ubus call network.interface dump 2>/dev/null | \
+                jsonfilter -e "@.interface[@.interface=\"$INTERFACE\"].device" 2>/dev/null | head -n 1)
+        fi
+    fi
+
+    if [ -n "$dev" ]; then
+        printf "%s\n" "$dev"
+    else
+        printf "%s\n" "$INTERFACE"
+    fi
+}
+
+#######################################
+# Resolve netifd DHCP/DHCPv6 logical interfaces bound to a physical/L3 device
+#######################################
+resolve_netifd_interfaces() {
+    local dev="$1"
+    local raw_ifaces=""
+    local result=""
+    local iface
+
+    if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+        raw_ifaces=$(ubus call network.interface dump 2>/dev/null | \
+            jsonfilter -e "@.interface[(@.l3_device=\"$dev\" || @.device=\"$dev\") && (@.proto=\"dhcp\" || @.proto=\"dhcpv6\")].interface" 2>/dev/null)
+    fi
+
+    for iface in $raw_ifaces; do
+        case "$iface" in
+            ""|lan|loopback) continue ;;
+        esac
+        case " $result " in
+            *" $iface "*) ;;
+            *) result="${result:+$result }$iface" ;;
+        esac
+    done
+
+    [ -n "$result" ] && printf "%s\n" "$result"
+}
+
+#######################################
+# Read default IPv4 route on the given netdev
+#######################################
+get_default_ipv4_route_on_dev() {
+    local dev="$1"
+    local route_line=""
+
+    route_line=$(ip -4 route show dev "$dev" 2>/dev/null | awk '/^default[ \t]/ {print; exit}')
+    if [ -z "$route_line" ]; then
+        route_line=$(ip -4 route show 2>/dev/null | awk -v d="$dev" '$1 == "default" {for (i = 1; i <= NF; i++) if ($i == "dev" && $(i + 1) == d) {print; exit}}')
+    fi
+
+    [ -n "$route_line" ] && printf "%s\n" "$route_line"
+}
+
+#######################################
+# Read IPv4 neighbor cache line for the gateway on the given netdev
+#######################################
+get_gateway_neigh_line() {
+    local dev="$1"
+    local gw="$2"
+
+    ip -4 neigh show dev "$dev" 2>/dev/null | awk -v gw="$gw" '$1 == gw {print; exit}'
+}
+
+#######################################
+# Detect whether the WAN interface has a stale IPoE/DHCP session (link up, but
+# missing IP/route or upstream gateway unreachable at L2/ARP).
+# Returns 0 when stale (sets wan_stale_reason / wan_stale_gateway), 1 otherwise.
+#######################################
+is_wan_session_stale() {
+    local dev="$1"
+    local carrier ip_addr route_line gw neigh_line
+
+    wan_stale_reason=""
+    wan_stale_gateway=""
+
+    # Do not bounce logical interfaces while the physical cable/link is down
+    if [ -r "$SYS_CLASS_NET_DIR/$dev/carrier" ]; then
+        carrier=$(cat "$SYS_CLASS_NET_DIR/$dev/carrier" 2>/dev/null)
+        if [ "$carrier" != "1" ]; then
+            return 1
+        fi
+    fi
+
+    ip_addr=$(ip -o -4 addr show dev "$dev" 2>/dev/null | awk '{print $4; exit}' | cut -d/ -f1)
+    if [ -z "$ip_addr" ]; then
+        wan_stale_reason="missing-ipv4"
+        return 0
+    fi
+
+    route_line=$(get_default_ipv4_route_on_dev "$dev")
+    if [ -z "$route_line" ]; then
+        wan_stale_reason="missing-default-route"
+        return 0
+    fi
+
+    gw=$(printf "%s\n" "$route_line" | awk '{for (i = 1; i < NF; i++) if ($i == "via") {print $(i + 1); exit}}')
+    [ -n "$gw" ] || return 1
+    wan_stale_gateway="$gw"
+
+    neigh_line=$(get_gateway_neigh_line "$dev" "$gw")
+    if [ -z "$neigh_line" ]; then
+        ping -I "$dev" -c 2 -W 1 -n "$gw" >/dev/null 2>&1 || true
+        neigh_line=$(get_gateway_neigh_line "$dev" "$gw")
+    fi
+
+    case "$neigh_line" in
+        *REACHABLE*|*STALE*|*DELAY*|*PROBE*|*PERMANENT*)
+            return 1
+            ;;
+        *)
+            wan_stale_reason="gateway-arp-unreachable"
+            return 0
+            ;;
+    esac
+}
+
+#######################################
+# Gate stale-WAN recovery by config flag and cooldown window
+#######################################
+should_recover_stale_wan() {
+    local dev now elapsed remaining
+
+    [ "$WAN_RECOVERY_ENABLED" -eq 1 ] || return 1
+
+    dev=$(resolve_wan_netdev)
+    [ -n "$dev" ] || return 1
+
+    is_wan_session_stale "$dev" || return 1
+
+    now=$(date +%s)
+    if [ "$last_wan_recovery_time" -gt 0 ] && [ "$WAN_RECOVERY_COOLDOWN" -gt 0 ]; then
+        elapsed=$((now - last_wan_recovery_time))
+        if [ "$elapsed" -lt "$WAN_RECOVERY_COOLDOWN" ]; then
+            remaining=$((WAN_RECOVERY_COOLDOWN - elapsed))
+            log_printf "$MSG_WAN_RECOVERY_COOLDOWN" "$dev" "$remaining"
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
+#######################################
+# Rebuild netifd DHCP/DHCPv6 interfaces to re-acquire fresh leases and BRAS state
+#######################################
+recover_stale_wan_session() {
+    local dev netifd_ifaces iface elapsed new_ip new_route
+
+    dev=$(resolve_wan_netdev)
+    [ -n "$dev" ] || return 1
+
+    netifd_ifaces=$(resolve_netifd_interfaces "$dev")
+    if [ -z "$netifd_ifaces" ] || ! command -v ifdown >/dev/null 2>&1 || ! command -v ifup >/dev/null 2>&1; then
+        log_printf "$MSG_WAN_RECOVERY_NO_NETIFD" "$dev"
+        return 1
+    fi
+
+    last_wan_recovery_time=$(date +%s)
+
+    if [ -n "$wan_stale_gateway" ]; then
+        log_printf "$MSG_WAN_STALE_RECOVERY_START_GW" "$wan_stale_gateway" "$dev" "$netifd_ifaces"
+    else
+        log_printf "$MSG_WAN_STALE_RECOVERY_START" "$dev" "$wan_stale_reason" "$netifd_ifaces"
+    fi
+
+    for iface in $netifd_ifaces; do
+        ifdown "$iface" >/dev/null 2>&1
+    done
+
+    if [ "$WAN_RECOVERY_DOWN_SLEEP" -gt 0 ] 2>/dev/null; then
+        sleep "$WAN_RECOVERY_DOWN_SLEEP"
+    fi
+
+    for iface in $netifd_ifaces; do
+        ifup "$iface" >/dev/null 2>&1
+    done
+
+    elapsed=0
+    while [ "$elapsed" -lt "$WAN_RECOVERY_WAIT" ]; do
+        new_ip=$(ip -o -4 addr show dev "$dev" 2>/dev/null | awk '{print $4; exit}' | cut -d/ -f1)
+        new_route=$(get_default_ipv4_route_on_dev "$dev")
+        if [ -n "$new_ip" ] && [ -n "$new_route" ]; then
+            log_printf "$MSG_WAN_STALE_RECOVERY_READY" "$dev" "$new_ip"
+            if [ "$WAN_RECOVERY_SETTLE_SLEEP" -gt 0 ] 2>/dev/null; then
+                sleep "$WAN_RECOVERY_SETTLE_SLEEP"
+            fi
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    log_printf "$MSG_WAN_STALE_RECOVERY_TIMEOUT" "$WAN_RECOVERY_WAIT" "$dev"
+    return 1
+}
+
+#######################################
 # Check network connectivity and handle login if needed
 # Arguments: $1 - is in limited monitoring or not
 #######################################
@@ -586,6 +824,14 @@ check_network_connectivity() {
             # Check if network is now reachable after authentication
             probe_network_reachability
             network_reachable=$?
+
+            if [ "$network_reachable" -eq 0 ] && should_recover_stale_wan; then
+                if recover_stale_wan_session; then
+                    handle_auth "$AUTH_PARAMS"
+                    probe_network_reachability
+                    network_reachable=$?
+                fi
+            fi
             
             if [ "$network_reachable" -eq 0 ]; then
                 # Auth failed to restore network
@@ -682,4 +928,6 @@ main() {
 }
 
 # Start the main function
-main
+if [ "${UESTC_AUTHCLIENT_MONITOR_SOURCE_ONLY:-0}" != "1" ]; then
+    main
+fi

@@ -42,6 +42,14 @@ init_i18n() {
         MSG_BACKOFF_RECONNECT="退避间隔结束，恢复网络连接。"
         MSG_LIMITED_MONITORING_BYPASSED="正处于退避模式，忽略限时监控。"
         MSG_AUTH_FAILED_NETWORK_STILL_DOWN="认证尝试后网络仍不可达。"
+
+        # Stale WAN session recovery messages
+        MSG_WAN_STALE_RECOVERY_START_GW="检测到网关 %s（接口 %s）二层/ARP 不可达（疑似陈旧会话），正在重置逻辑接口 (%s) 重新获取 DHCP..."
+        MSG_WAN_STALE_RECOVERY_START="检测到接口 %s 缺少有效 IP/路由（原因：%s），正在重置逻辑接口 (%s) 重新获取 DHCP..."
+        MSG_WAN_STALE_RECOVERY_READY="接口 %s 已重新获取到 IP 地址 %s，立即重试认证..."
+        MSG_WAN_STALE_RECOVERY_TIMEOUT="等待 %s 秒后，接口 %s 仍未重新获取到有效 IP 与默认路由，继续退避等待。"
+        MSG_WAN_RECOVERY_COOLDOWN="接口 %s 仍处于陈旧会话恢复冷却期（剩余 %s 秒），跳过本次 DHCP 重建。"
+        MSG_WAN_RECOVERY_NO_NETIFD="未找到接口 %s 对应的 DHCP/DHCPv6 逻辑接口或 ifdown/ifup 不可用，跳过自动重建。"
         
         # Service messages
         MSG_SERVICE_STARTED="服务已启动。"
@@ -106,6 +114,14 @@ init_i18n() {
         MSG_BACKOFF_RECONNECT="Backoff period ended, restoring network connection."
         MSG_LIMITED_MONITORING_BYPASSED="In backoff mode, bypassing limited monitoring."
         MSG_AUTH_FAILED_NETWORK_STILL_DOWN="Network still unreachable after authentication attempt."
+
+        # Stale WAN session recovery messages
+        MSG_WAN_STALE_RECOVERY_START_GW="Gateway %s on %s is unreachable at L2/ARP (stale session detected); restarting logical interfaces (%s) to renew DHCP..."
+        MSG_WAN_STALE_RECOVERY_START="Interface %s lacks a valid IP/route (reason: %s); restarting logical interfaces (%s) to renew DHCP..."
+        MSG_WAN_STALE_RECOVERY_READY="Interface %s re-acquired IP %s; retrying authentication immediately..."
+        MSG_WAN_STALE_RECOVERY_TIMEOUT="After waiting %s seconds, interface %s still has no valid IP and default route; continuing backoff."
+        MSG_WAN_RECOVERY_COOLDOWN="Stale WAN recovery on %s is in cooldown (%s seconds remaining); skipping DHCP rebuild."
+        MSG_WAN_RECOVERY_NO_NETIFD="No DHCP/DHCPv6 netifd interfaces found for %s or ifdown/ifup unavailable; skipping automatic WAN rebuild."
         
         # Service messages
         MSG_SERVICE_STARTED="Service started."
